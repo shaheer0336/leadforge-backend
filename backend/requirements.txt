@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+pydantic-settings
+python-dotenv
+PyJWT
+supabase
+bcrypt>=4.1
+email-validator
+httpx>=0.27
+beautifulsoup4>=4.12
