@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from datetime import datetime, timezone
 from typing import Any
 
@@ -21,7 +21,14 @@ from app.services.supabase_client import get_supabase_client
 
 logger = logging.getLogger(__name__)
 
+# Two pools, used together on purpose (not a duplicate):
+# _scrape_pool bounds a single website scrape with a hard timeout.
+# _row_pool lets up to 4 businesses be enriched at the same time instead
+# of one at a time - this is the main speed fix. A row-worker blocks on
+# _scrape_pool, but since that's a *different* executor there's no
+# same-pool deadlock.
 _scrape_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lead-scrape")
+_row_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lead-row")
 
 
 def _now_iso() -> str:
@@ -303,21 +310,37 @@ def run_lead_generation_job(job_id: str, client_id: str, vertical_id: str) -> No
         total_to_process = len(all_rows)
         _update_job(job_id, {"leads_processed": 0, "leads_found": total_to_process})
 
+        # Pass 1: dedup is pure in-memory work (no network calls), so do it
+        # up front for every row. This also means we never waste time
+        # scraping a business we're going to throw away as a duplicate.
         processed = 0
-
+        rows_to_enrich: list[DiscoveredRow] = []
         for row in all_rows:
             identity = discovered_identity_key(row)
             if identity in seen_in_job:
                 summary["duplicates"] += 1
                 processed += 1
-                _update_job(
-                    job_id,
-                    {"leads_processed": processed, "leads_found": total_to_process},
-                )
-                continue
-            seen_in_job.add(identity)
+            else:
+                seen_in_job.add(identity)
+                rows_to_enrich.append(row)
 
-            email = _enrich_email(row)
+        if processed:
+            _update_job(job_id, {"leads_processed": processed, "leads_found": total_to_process})
+
+        # Pass 2: enrich up to 4 businesses at once instead of one at a time.
+        # Website scraping is the slow part (network + retries), so this is
+        # what actually cuts wall-clock time; DB writes stay on the main
+        # thread as each result lands, so there's no concurrent-write risk.
+        futures = {_row_pool.submit(_enrich_email, row): row for row in rows_to_enrich}
+
+        for future in as_completed(futures):
+            row = futures[future]
+            try:
+                email = future.result()
+            except Exception:  # noqa: BLE001
+                logger.exception("Enrichment failed for %s", row.company_name)
+                email = None
+
             promoted_id: str | None = None
             source_tag = row.source
             if email:
@@ -363,7 +386,6 @@ def run_lead_generation_job(job_id: str, client_id: str, vertical_id: str) -> No
                 job_id,
                 {"leads_processed": processed, "leads_found": total_to_process},
             )
-            time.sleep(0.1)
 
         _update_job(
             job_id,
